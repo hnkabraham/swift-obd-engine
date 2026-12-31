@@ -112,6 +112,7 @@ private actor OBDInitializationFlight {
         let useWarmStart: Bool
         let transportGeneration: UInt64
         let vehicleSelectionGeneration: UInt64
+        let cancellationEpoch: UInt64
     }
 
     private struct ActiveFlight {
@@ -161,8 +162,11 @@ private actor OBDInitializationFlight {
         }
     }
 
-    func cancel() {
-        active?.task.cancel()
+    /// Cancels only a flight requested before `epoch`. Callers reach this
+    /// actor asynchronously, so a newer request may already own the flight.
+    func cancel(requestedBefore epoch: UInt64) {
+        guard let active, active.key.cancellationEpoch < epoch else { return }
+        active.task.cancel()
     }
 }
 
@@ -222,6 +226,7 @@ public final class OBDService: @unchecked Sendable {
     private var _supportedMode01PIDs: Set<UInt8> = []
     private var _protocolProbeLatency: TimeInterval?
     private var _vehicleSelectionGeneration: UInt64 = 0
+    private var _initializationCancellationEpoch: UInt64 = 0
 
     private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
         stateLock.lock()
@@ -292,9 +297,6 @@ public final class OBDService: @unchecked Sendable {
         get { withStateLock { _protocolProbeLatency } }
         set { withStateLock { _protocolProbeLatency = newValue } }
     }
-    private var vehicleSelectionGeneration: UInt64 {
-        withStateLock { _vehicleSelectionGeneration }
-    }
 
     public init(
         connectionManager: OBDConnectionManager = OBDConnectionManager(),
@@ -333,7 +335,7 @@ public final class OBDService: @unchecked Sendable {
     // MARK: - Connection
 
     public func connect() {
-        Task { await initializationFlight.cancel() }
+        cancelInitializationInProgress()
         connectionManager.delegate = self
         demoConnectionState = nil
         isDemoMode = false
@@ -372,7 +374,7 @@ public final class OBDService: @unchecked Sendable {
     }
 
     public func disconnect() {
-        Task { await initializationFlight.cancel() }
+        cancelInitializationInProgress()
         let wasDemo = isDemoMode
         isDemoMode = false
         selectedVehicle = nil
@@ -395,7 +397,7 @@ public final class OBDService: @unchecked Sendable {
     /// evidence or capabilities learned for a vehicle that is no longer
     /// selected.
     public func deselectVehicle() {
-        Task { await initializationFlight.cancel() }
+        cancelInitializationInProgress()
         selectedVehicle = nil
         resetVehicleLink()
         updateVehicleLinkState(
@@ -528,7 +530,9 @@ public final class OBDService: @unchecked Sendable {
             }
         }
 
-        let selectionGeneration = vehicleSelectionGeneration
+        let (selectionGeneration, cancellationEpoch) = withStateLock {
+            (_vehicleSelectionGeneration, _initializationCancellationEpoch)
+        }
         let cached = forceAutomaticProtocol
             ? nil
             : vehicleID.flatMap {
@@ -540,7 +544,8 @@ public final class OBDService: @unchecked Sendable {
             forceAutomaticProtocol: forceAutomaticProtocol,
             useWarmStart: useWarmStart,
             transportGeneration: generation,
-            vehicleSelectionGeneration: selectionGeneration
+            vehicleSelectionGeneration: selectionGeneration,
+            cancellationEpoch: cancellationEpoch
         )
 
         try await initializationFlight.run(
@@ -557,6 +562,7 @@ public final class OBDService: @unchecked Sendable {
                         return try await self.performInitialization(
                             transport: transport,
                             generation: generation,
+                            selectionGeneration: selectionGeneration,
                             cached: cached,
                             forceAutomaticProtocol:
                                 forceAutomaticProtocol,
@@ -654,6 +660,7 @@ public final class OBDService: @unchecked Sendable {
     private func performInitialization(
         transport: any OBDCommandTransport,
         generation: UInt64,
+        selectionGeneration: UInt64,
         cached: OBDVehicleCapabilities?,
         forceAutomaticProtocol: Bool,
         useWarmStart: Bool
@@ -663,7 +670,10 @@ public final class OBDService: @unchecked Sendable {
             generation: generation
         )
         if !useWarmStart {
-            updateVehicleLinkState(.initializingAdapter)
+            publishInitializationProgress(
+                .initializingAdapter,
+                selectionGeneration: selectionGeneration
+            )
         }
 
         let setupCommands: [ELM327Command]
@@ -699,7 +709,10 @@ public final class OBDService: @unchecked Sendable {
             throw error
         }
 
-        updateVehicleLinkState(.searchingVehicleProtocol)
+        publishInitializationProgress(
+            .searchingVehicleProtocol,
+            selectionGeneration: selectionGeneration
+        )
 
         var probeResponse: String?
         var probeLatency: TimeInterval = 0
@@ -1386,7 +1399,7 @@ public final class OBDService: @unchecked Sendable {
             )
         }
 
-        let attributedCode = try await readFreezeFrameDTC(
+        let attribution = try await readFreezeFrameAttribution(
             frameNumber: frameNumber
         )
         // A stored record answers PID 02, so a silent frame beyond the
@@ -1394,10 +1407,10 @@ public final class OBDService: @unchecked Sendable {
         // value PIDs against it would cost six NO DATA timeouts per scan on
         // every single-frame vehicle. Frame 0 keeps full probing for ECUs
         // that store data without implementing PID 02.
-        if frameNumber > 0, attributedCode == nil {
+        if frameNumber > 0, attribution == nil {
             return nil
         }
-        let actualCode = attributedCode ?? FreezeFrameData.unattributedDTCCode
+        let actualCode = attribution?.code ?? FreezeFrameData.unattributedDTCCode
         var values: [PIDValue] = []
         for definition in definitions {
             // The frame number must reach every PID read: requesting frame 1's
@@ -1415,8 +1428,18 @@ public final class OBDService: @unchecked Sendable {
                     response,
                     definition: definition,
                     responseService: 0x42,
-                    frameNumber: frameNumber
+                    frameNumber: frameNumber,
+                    onlyFrom: attribution?.ecuAddress
                 ) else {
+                    // Another ECU's record must not be filed under this DTC.
+                    if parser.parsePIDResponse(
+                        response,
+                        definition: definition,
+                        responseService: 0x42,
+                        frameNumber: frameNumber
+                    ) != nil {
+                        continue
+                    }
                     throw OBDError.invalidResponse
                 }
                 values.append(value)
@@ -1429,7 +1452,7 @@ public final class OBDService: @unchecked Sendable {
         // A record whose stored parameters fall outside the six standard
         // PIDs still exists — its PID 02 attribution is evidence on its own
         // and must not be conflated with "no record here".
-        if values.isEmpty, attributedCode == nil {
+        if values.isEmpty, attribution == nil {
             return nil
         }
         return FreezeFrameData(
@@ -1490,7 +1513,9 @@ public final class OBDService: @unchecked Sendable {
         return frames.first { $0.dtcCode == dtcCode } ?? frames.first
     }
 
-    private func readFreezeFrameDTC(frameNumber: UInt8) async throws -> String? {
+    private func readFreezeFrameAttribution(
+        frameNumber: UInt8
+    ) async throws -> (code: String, ecuAddress: String?)? {
         let command = ELM327Command.readFreezeFramePID("02", frameNumber: frameNumber)
         do {
             let response = try await commandCoordinator.send(command)
@@ -1508,7 +1533,7 @@ public final class OBDService: @unchecked Sendable {
                 return payload[index + 2] == frameNumber
             }
             guard hasPIDResponse else { throw OBDError.invalidResponse }
-            return parser.parseFreezeFrameDTC(
+            return parser.freezeFrameAttribution(
                 from: response,
                 frameNumber: frameNumber
             )
@@ -1780,7 +1805,7 @@ public final class OBDService: @unchecked Sendable {
                         )
                     )
                     if error is OBDCommandCoordinatorError {
-                        disconnect()
+                        abandonUnrestoredAdapter()
                         shouldStop = true
                         break
                     }
@@ -1825,7 +1850,7 @@ public final class OBDService: @unchecked Sendable {
                     )
                 )
                 if error is OBDCommandCoordinatorError {
-                    disconnect()
+                    abandonUnrestoredAdapter()
                     shouldStop = true
                 }
             }
@@ -2356,6 +2381,26 @@ public final class OBDService: @unchecked Sendable {
 
     // MARK: - Helpers
 
+    /// Cancels the initialization that is running now without touching one
+    /// requested after this call returns.
+    private func cancelInitializationInProgress() {
+        let epoch = withStateLock { () -> UInt64 in
+            _initializationCancellationEpoch &+= 1
+            return _initializationCancellationEpoch
+        }
+        Task { await initializationFlight.cancel(requestedBefore: epoch) }
+    }
+
+    /// Drops an adapter whose request header could not be restored.
+    ///
+    /// A link that is already gone has nothing left to protect: reconnecting
+    /// resets the adapter, and an intentional disconnect here would deselect
+    /// the vehicle and cancel that reconnect.
+    private func abandonUnrestoredAdapter() {
+        guard commandTransport.isConnected else { return }
+        disconnect()
+    }
+
     private func resetVehicleLink() {
         isInitialized = false
         detectedProtocolIdentifier = nil
@@ -2426,6 +2471,25 @@ public final class OBDService: @unchecked Sendable {
     ) {
         vehicleLinkState = state
         onVehicleLinkStateChange?(state)
+    }
+
+    /// A superseded flight can never publish an outcome, so it must not publish
+    /// progress either: nothing would move the link out of that state again.
+    private func publishInitializationProgress(
+        _ state: OBDVehicleLinkState,
+        selectionGeneration: UInt64
+    ) {
+        let ownsSession = withStateLock { () -> Bool in
+            guard !_isDemoMode,
+                  _vehicleSelectionGeneration == selectionGeneration else {
+                return false
+            }
+            _vehicleLinkState = state
+            return true
+        }
+        if ownsSession {
+            onVehicleLinkStateChange?(state)
+        }
     }
 
     private func validateConnectedVehicleIdentity(
@@ -2643,7 +2707,9 @@ public final class OBDService: @unchecked Sendable {
                 relatedTSBs: existing.relatedTSBs.isEmpty
                     ? value.relatedTSBs
                     : existing.relatedTSBs,
-                observedStatuses: statuses
+                observedStatuses: statuses,
+                isSeverityClassified: existing.isSeverityClassified ||
+                    value.isSeverityClassified
             )
         }
 
@@ -2698,13 +2764,11 @@ public final class OBDService: @unchecked Sendable {
 
         if let serviceToken = command.split(whereSeparator: \.isWhitespace).first,
            let service = UInt8(serviceToken, radix: 16),
-           let negative = parser.responsePayloads(from: response).first(where: {
-               $0.count >= 3 && $0[0] == 0x7F && $0[1] == service
-           }) {
-            let responseCode = negative[2]
-            if responseCode == 0x11 ||
-                responseCode == 0x12 ||
-                responseCode == 0x31 {
+           let responseCode = Self.decisiveNegativeResponseCode(
+               for: service,
+               in: parser.addressedResponsePayloads(from: response)
+           ) {
+            if Self.unsupportedResponseCodes.contains(responseCode) {
                 throw OBDError.unsupportedByVehicle(.commandFailed(
                     String(
                         format: String(
@@ -2757,6 +2821,52 @@ public final class OBDService: @unchecked Sendable {
         }
     }
 
+    /// serviceNotSupported, subFunctionNotSupported, requestOutOfRange.
+    private static let unsupportedResponseCodes: Set<UInt8> = [
+        0x11, 0x12, 0x31,
+    ]
+
+    /// The first negative response that decides the outcome of a request.
+    ///
+    /// Two negatives say nothing about the answer that came with them:
+    /// - `7F xx 78` (response pending) announces that the same ECU's real
+    ///   answer follows, which is routine for Mode 04.
+    /// - On a functional read, one ECU not supporting the service must not
+    ///   discard another ECU's data. Mode 04 stays strict, because a clear is
+    ///   only done when no ECU refused it.
+    private static func decisiveNegativeResponseCode(
+        for service: UInt8,
+        in payloads: [AddressedOBDResponsePayload]
+    ) -> UInt8? {
+        func isPositive(_ payload: AddressedOBDResponsePayload) -> Bool {
+            payload.bytes.first == service &+ 0x40
+        }
+        func isNegative(_ payload: AddressedOBDResponsePayload) -> Bool {
+            payload.bytes.count >= 3 &&
+                payload.bytes[0] == 0x7F &&
+                payload.bytes[1] == service
+        }
+
+        for (index, payload) in payloads.enumerated()
+            where isNegative(payload) {
+            let code = payload.bytes[2]
+            if code == 0x78,
+               payloads[(index + 1)...].contains(where: {
+                   $0.ecuAddress == payload.ecuAddress &&
+                       (isPositive($0) || isNegative($0))
+               }) {
+                continue
+            }
+            if service != 0x04,
+               unsupportedResponseCodes.contains(code),
+               payloads.contains(where: isPositive) {
+                continue
+            }
+            return code
+        }
+        return nil
+    }
+
     private func isNoDataResponse(_ response: String) -> Bool {
         response
             .uppercased()
@@ -2806,13 +2916,13 @@ extension OBDService: OBDConnectionManagerDelegate {
                 updateVehicleLinkState(.adapterConnected)
             }
         case .error(let message):
-            Task { await initializationFlight.cancel() }
+            cancelInitializationInProgress()
             resetVehicleLink()
             updateVehicleLinkState(
                 .error(message: message, adapterConnected: false)
             )
         case .disconnected, .scanning, .connecting, .disconnecting:
-            Task { await initializationFlight.cancel() }
+            cancelInitializationInProgress()
             resetVehicleLink()
             updateVehicleLinkState(.disconnected)
         }

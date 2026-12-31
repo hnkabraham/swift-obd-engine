@@ -606,6 +606,26 @@ final class OBDLifecycleHardeningTests: XCTestCase {
         XCTAssertEqual(service.vehicleLinkState, .adapterConnected)
     }
 
+    func testDeselectVehicleDoesNotCancelTheNextInitialization()
+        async throws {
+        let transport = LifecycleTransport { command in
+            lifecycleInitializationResponse(command)
+        }
+        let service = OBDService(
+            commandTransport: transport,
+            capabilityCache: LifecycleMemoryCapabilityStore()
+        )
+
+        // The cancellation is delivered asynchronously, so one pass could win
+        // the race by luck.
+        for _ in 0..<200 {
+            service.deselectVehicle()
+            let next = Vehicle(make: "Honda", model: "Accord", year: 2020)
+            try await service.initialize(for: next)
+            XCTAssertTrue(service.isVehicleReady(for: next))
+        }
+    }
+
     func testForegroundReconciliationPreservesTransportButRequiresFreshProbe()
         async throws {
         let transport = LifecycleTransport { command in
@@ -693,6 +713,36 @@ final class OBDLifecycleHardeningTests: XCTestCase {
         )
     }
 
+    func testSupersededInitializationDoesNotPublishProgress()
+        async throws {
+        let gate = LifecycleAsyncGate()
+        let transport = LifecycleTransport { command in
+            if command.raw == "ATZ" {
+                await gate.enterAndWait()
+            }
+            return lifecycleInitializationResponse(command)
+        }
+        let service = OBDService(
+            commandTransport: transport,
+            capabilityCache: LifecycleMemoryCapabilityStore()
+        )
+        let suspendedFlight = Task {
+            try await service.initialize(for: vehicle)
+        }
+        await gate.waitUntilEntered()
+
+        service.reconcileConnectionOnForeground()
+        await gate.release()
+
+        do {
+            try await suspendedFlight.value
+            XCTFail("The pre-foreground validation must not become ready")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(service.vehicleLinkState, .adapterConnected)
+    }
+
     func testMode04RequiresFreshMatchingVINImmediatelyBeforeClear()
         async throws {
         let ecuVINResponse = asciiHex(vehicle.vin!)
@@ -716,6 +766,60 @@ final class OBDLifecycleHardeningTests: XCTestCase {
         XCTAssertEqual(
             Array(transport.recordedCommands.map(\.raw).suffix(2)),
             ["09 02", "04"]
+        )
+    }
+
+    func testMode04AcceptsPositiveReplyAfterResponsePending()
+        async throws {
+        let service = makeClearService(
+            clearResponse: "7E8 03 7F 04 78\r7E8 01 44>"
+        )
+
+        try await service.clearDTCs(for: vehicle)
+
+        // ISO 14230: the same ECU, but the length in its header changes.
+        let kwpService = makeClearService(
+            clearResponse: "83F1107F04787F\r81F11044C6>"
+        )
+        try await kwpService.clearDTCs(for: vehicle)
+    }
+
+    func testMode04StillFailsWhenAnyECUDoesNotConfirmTheClear()
+        async {
+        let responses = [
+            // Pending, and the final answer never arrived.
+            "7E8 03 7F 04 78>",
+            // The pending ECU stayed silent; only another one cleared.
+            "7E8 03 7F 04 78\r7E9 01 44>",
+            "7E8 03 7F 04 78\r7E8 03 7F 04 22>",
+            "7E8 01 44\r7E9 03 7F 04 22>",
+            "7E8 01 44\r7E9 03 7F 04 11>",
+        ]
+        for response in responses {
+            let service = makeClearService(clearResponse: response)
+            do {
+                try await service.clearDTCs(for: vehicle)
+                XCTFail("Must not report a completed clear for \(response)")
+            } catch {
+                XCTAssertTrue(error is OBDError)
+            }
+        }
+    }
+
+    private func makeClearService(clearResponse: String) -> OBDService {
+        let ecuVINResponse = asciiHex(vehicle.vin!)
+        return OBDService(
+            commandTransport: LifecycleTransport { command in
+                switch command.raw {
+                case "09 02":
+                    return ecuVINResponse
+                case "04":
+                    return clearResponse
+                default:
+                    return lifecycleInitializationResponse(command)
+                }
+            },
+            capabilityCache: LifecycleMemoryCapabilityStore()
         )
     }
 

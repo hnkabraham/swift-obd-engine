@@ -290,6 +290,15 @@ final class OBDTransportReassemblyTests: XCTestCase {
         """
         XCTAssertEqual(parser.parseECUName(from: legacy), "ECM-EngineControl")
         XCTAssertNil(parser.parseECUName(from: "NO DATA>"))
+
+        // The code in a negative response can be printable ASCII (0x78 is "x",
+        // 0x31 is "1") and must not become part of the name.
+        XCTAssertEqual(
+            parser.parseECUName(
+                from: "7E8 03 7F 09 78\r7E8 06 49 0A 01 45 43 4D\r7E9 03 7F 09 31>"
+            ),
+            "ECM"
+        )
     }
 
     func testRawASCIIVINIsNotMistakenForLegacyHeader() {
@@ -385,6 +394,18 @@ final class OBDPIDReferenceVectorTests: XCTestCase {
             65_535.0 * 2 / 65_536,
             accuracy: 0.000_001
         )
+    }
+
+    func testBank2CatalystTemperatureUsesItsOwnPID() {
+        // 0x3E is bank 1 sensor 2, so using it here showed the wrong bank.
+        XCTAssertEqual(StandardPIDLibrary.catalystTemp2.hexCode, "3D")
+
+        let value = parser.parsePIDValue(
+            hexCode: "3D",
+            rawBytes: [0x11, 0x94],
+            definition: StandardPIDLibrary.catalystTemp2
+        )
+        XCTAssertEqual(value?.value ?? -1, 410, accuracy: 0.001)
     }
 
     func testUnverifiedGenericPIDsAreNotAdvertised() {
@@ -608,6 +629,30 @@ final class OBDScanCompletenessTests: XCTestCase {
         XCTAssertTrue(scan.liveData.isEmpty)
     }
 
+    func testSecondECUWithoutTheServiceDoesNotHideAnotherECUsCodes() async throws {
+        let transport = ScriptedOBDTransport { command in
+            if command.raw == "ATDPN" { return "A6" }
+            if command.raw.hasPrefix("AT") { return "OK" }
+            switch command.raw {
+            case "01 00":
+                return "7E8 06 41 00 00 00 00 00\r7E9 03 7F 01 12"
+            case "03":
+                return "7E8 04 43 01 04 20\r7E9 03 7F 03 11"
+            case "07":
+                return "7E9 03 7F 07 11\r7E8 04 47 01 01 33"
+            case "01 01":
+                return "7E8 06 41 01 00 07 00 00"
+            default:
+                return "NO DATA"
+            }
+        }
+        let service = OBDService(commandTransport: transport)
+
+        let scan = try await service.performFullScan(vehicle: vehicle)
+
+        XCTAssertEqual(scan.dtcs.map(\.code), ["P0420", "P0133"])
+    }
+
     func testUnsupportedVehicleClassificationIsStructuralAndLocaleIndependent() {
         // Classification must key off the error CASE, never off localized
         // display text: on a non-English device the old substring match lost
@@ -672,6 +717,63 @@ final class OBDScanCompletenessTests: XCTestCase {
         XCTAssertEqual(scan.freezeFrames.count, 1)
         XCTAssertEqual(frame.dtcCode, "P0133")
         XCTAssertEqual(frame.pids.map(\.pid.hexCode), ["04"])
+    }
+
+    func testFreezeFrameComesFromTheECUThatStoredTheCode() async throws {
+        let engine = "7E8 05 42 02 00 03 01"
+        let transmission = "7E9 05 42 02 00 00 00"
+        for attribution in [
+            "\(engine)\r\(transmission)", "\(transmission)\r\(engine)",
+        ] {
+            let service = OBDService(
+                commandTransport: ScriptedOBDTransport { command in
+                    command.raw == "02 02 00" ? attribution : "NO DATA"
+                }
+            )
+            let frame = try await service.readFreezeFrame()
+            XCTAssertEqual(frame?.dtcCode, "P0301")
+        }
+
+        // Only the second ECU holds a record, so its values belong to the
+        // code even though another ECU with a lower address also answers.
+        let service = OBDService(
+            commandTransport: ScriptedOBDTransport { command in
+                switch command.raw {
+                case "02 02 00":
+                    return "7E8 05 42 02 00 00 00\r7E9 05 42 02 00 07 00"
+                case "02 0C 00":
+                    return "7E8 05 42 0C 00 00 00\r7E9 05 42 0C 00 1A F8"
+                case "02 05 00":
+                    return "7E8 04 42 05 00 28"
+                default:
+                    return "NO DATA"
+                }
+            }
+        )
+        let result = try await service.readFreezeFrame()
+        let frame = try XCTUnwrap(result)
+        XCTAssertEqual(frame.dtcCode, "P0700")
+        XCTAssertEqual(frame.pids.map(\.pid.hexCode), ["0C"])
+        XCTAssertEqual(frame.pids.first?.value ?? -1, 1726, accuracy: 0.001)
+    }
+
+    func testFreezeFrameKeepsValuesWhenKWPHeaderCarriesTheLength() async throws {
+        // ISO 14230 puts the message length in the first header byte, so one
+        // ECU's replies do not share a header: 85 F1 10, then 84 F1 10.
+        let service = OBDService(
+            commandTransport: ScriptedOBDTransport { command in
+                switch command.raw {
+                case "02 02 00": return "85F1104202000301CE"
+                case "02 0C 00": return "85F110420C001AF8E6"
+                case "02 05 00": return "84F1104205007B47"
+                default: return "NO DATA"
+                }
+            }
+        )
+        let result = try await service.readFreezeFrame()
+        let frame = try XCTUnwrap(result)
+        XCTAssertEqual(frame.dtcCode, "P0301")
+        XCTAssertEqual(frame.pids.map(\.pid.hexCode), ["05", "0C"])
     }
 
     func testFreezeFrameUsesExplicitLabelWhenPID02IsUnavailable() async throws {
@@ -821,6 +923,27 @@ final class DTCSeverityClassificationTests: XCTestCase {
             dtc.isSeverityClassified,
             "An unrecognized code must not claim an assessed severity"
         )
+    }
+
+    func testUnrecognizedCodeStaysUnassessedWhenSeveralServicesReportIt() async throws {
+        let transport = ScriptedOBDTransport { command in
+            if command.raw == "ATDPN" { return "A6" }
+            if command.raw.hasPrefix("AT") { return "OK" }
+            switch command.raw {
+            case "01 00": return "7E8 06 41 00 BE 3F A8 13"
+            case "03": return "7E8 04 43 01 12 34"
+            case "07": return "7E8 04 47 01 12 34"
+            case "0A": return "7E8 02 4A 00"
+            case "01 01": return "7E8 06 41 01 00 07 00 00"
+            default: return "NO DATA"
+            }
+        }
+        let service = OBDService(commandTransport: transport)
+        let scan = try await service.performFullScan(vehicle: vehicle)
+
+        let dtc = try XCTUnwrap(scan.dtcs.first)
+        XCTAssertEqual(dtc.observedStatuses, [.confirmed, .pending])
+        XCTAssertFalse(dtc.isSeverityClassified)
     }
 
     func testClassifiedCodeKeepsItsAssessment() throws {

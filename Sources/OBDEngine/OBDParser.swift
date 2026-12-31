@@ -40,6 +40,15 @@ public struct AddressedOBDResponsePayload: Equatable, Sendable {
         self.isLegacyTransport = isLegacyTransport
         self.isCAF1Formatted = isCAF1Formatted
     }
+
+    /// Identifies the answering ECU across different replies.
+    ///
+    /// A legacy `sourceAddress` is the whole three-byte header, and ISO 14230
+    /// puts the message length in its first byte, so one ECU's replies can
+    /// carry different headers. Only the last header byte names the sender.
+    var ecuAddress: String? {
+        isLegacyTransport ? sourceAddress.map { String($0.suffix(2)) } : sourceAddress
+    }
 }
 
 /// Turns ELM327 text responses into typed OBD-II values.
@@ -54,7 +63,7 @@ public final class OBDParser: OBDParserProtocol {
 
     private static let twoBytePIDs: Set<String> = [
         "0C", "10", "1F", "21", "23",
-        "3C", "3E", "42", "43", "44",
+        "3C", "3D", "3E", "42", "43", "44",
     ]
 
     private static let fourBytePIDs: Set<String> = ["24", "25"]
@@ -101,6 +110,23 @@ public final class OBDParser: OBDParserProtocol {
         responseService: UInt8 = 0x41,
         frameNumber: UInt8 = 0
     ) -> PIDValue? {
+        parsePIDResponse(
+            rawData,
+            definition: definition,
+            responseService: responseService,
+            frameNumber: frameNumber,
+            onlyFrom: nil
+        )
+    }
+
+    /// `ecuAddress` limits the reading to one ECU; nil accepts any.
+    func parsePIDResponse(
+        _ rawData: String,
+        definition: PIDDefinition,
+        responseService: UInt8,
+        frameNumber: UInt8,
+        onlyFrom ecuAddress: String?
+    ) -> PIDValue? {
         guard let pid = UInt8(Self.normalizedPID(definition.hexCode), radix: 16) else { return nil }
 
         // More than one ECU can answer the same Mode 01 request, and a gateway
@@ -111,7 +137,8 @@ public final class OBDParser: OBDParserProtocol {
         // (`readCustomPID` already applies this rule for imported PIDs.)
         var candidates: [(address: String, value: PIDValue)] = []
 
-        for payload in decodedAddressedFrames(from: rawData) {
+        for payload in decodedAddressedFrames(from: rawData)
+            where ecuAddress == nil || payload.ecuAddress == ecuAddress {
             let frame = payload.bytes
             guard let serviceIndex = frame.firstIndex(of: responseService),
                   frame.indices.contains(serviceIndex + 1),
@@ -313,7 +340,21 @@ public final class OBDParser: OBDParserProtocol {
         from rawData: String,
         frameNumber: UInt8 = 0
     ) -> String? {
-        for frame in decodedFrames(from: rawData) {
+        freezeFrameAttribution(from: rawData, frameNumber: frameNumber)?.code
+    }
+
+    /// The triggering DTC together with the ECU that stored the record.
+    ///
+    /// Every ECU answers PID 02, and one without a stored record answers
+    /// `00 00`, so a zero only rules out the ECU that sent it. When several
+    /// ECUs hold a record the lowest address wins, as in `parsePIDResponse`.
+    func freezeFrameAttribution(
+        from rawData: String,
+        frameNumber: UInt8
+    ) -> (code: String, ecuAddress: String?)? {
+        var candidates: [(code: String, ecuAddress: String?)] = []
+        for payload in decodedAddressedFrames(from: rawData) {
+            let frame = payload.bytes
             guard let serviceIndex = frame.indices.first(where: {
                 frame[$0] == 0x42 &&
                     frame.indices.contains($0 + 4) &&
@@ -325,9 +366,12 @@ public final class OBDParser: OBDParserProtocol {
 
             let raw = (UInt16(frame[serviceIndex + 3]) << 8) |
                 UInt16(frame[serviceIndex + 4])
-            return raw == 0 ? nil : decodeDTC(raw)
+            guard raw != 0 else { continue }
+            candidates.append((decodeDTC(raw), payload.ecuAddress))
         }
-        return nil
+        return candidates.min {
+            ($0.ecuAddress ?? "") < ($1.ecuAddress ?? "")
+        }
     }
 
     // MARK: - Vehicle identification number
@@ -376,10 +420,12 @@ public final class OBDParser: OBDParserProtocol {
     /// service echo and record counter are removed per payload; left in, the
     /// 0x49 echo surfaced as a leading "I". J1979 pads the 20-byte name with
     /// 0x00 and separates the short and long names with one, so only
-    /// printable ASCII is kept.
+    /// printable ASCII is kept. Negative responses carry no name, and their
+    /// code byte can itself be printable, so they are skipped.
     public func parseECUName(from rawData: String) -> String? {
         var ascii: [UInt8] = []
-        for frame in decodedFrames(from: rawData) {
+        for frame in decodedFrames(from: rawData)
+            where !frame.starts(with: [0x7F, 0x09]) {
             var start = 0
             if let serviceIndex = frame.indices.first(where: {
                 frame[$0] == 0x49 &&

@@ -381,6 +381,33 @@ final class OBDServiceEnhancedIntegrationTests: XCTestCase {
         )
     }
 
+    func testLinkDropDuringEnhancedReadKeepsTheSelectedVehicle() async throws {
+        let link = AdvancedLinkHandle()
+        let transport = AdvancedScriptedTransport { command in
+            if let response = initializationResponse(
+                for: command,
+                protocolIdentifier: "A6"
+            ) {
+                return response
+            }
+            link.transport?.dropLink()
+            return "NO DATA>"
+        }
+        link.transport = transport
+        let service = OBDService(commandTransport: transport)
+        let vehicle = Vehicle(make: "Honda", model: "Accord", year: 2020)
+        try await service.initialize(for: vehicle)
+
+        let report = try await service.readEnhancedDiagnostics(
+            profile: advancedProfile(includeDTCRead: true)
+        )
+
+        XCTAssertTrue(report.values.isEmpty)
+        XCTAssertFalse(transport.recordedCommands.contains("19 02 FF"))
+        // An intentional disconnect would clear this and stop the reconnect.
+        XCTAssertEqual(service.selectedVehicle?.id, vehicle.id)
+    }
+
     func testRestorationFailureDiscardsResponseDisconnectsAndStopsProfile() async throws {
         let transport = AdvancedScriptedTransport { command in
             if command.raw == "ATSH 7DF" {
@@ -534,9 +561,12 @@ private final class AdvancedScriptedTransport:
     OBDCommandTransport,
     @unchecked Sendable
 {
-    let isConnected: Bool
+    var isConnected: Bool {
+        lock.withLock { connected }
+    }
 
     private let lock = NSLock()
+    private var connected: Bool
     private var commandLog: [String] = []
     private let handler:
         @Sendable (ELM327Command) async throws -> String
@@ -546,7 +576,7 @@ private final class AdvancedScriptedTransport:
         handler: @escaping
             @Sendable (ELM327Command) async throws -> String
     ) {
-        self.isConnected = isConnected
+        connected = isConnected
         self.handler = handler
     }
 
@@ -554,12 +584,22 @@ private final class AdvancedScriptedTransport:
         lock.withLock { commandLog }
     }
 
+    func dropLink() {
+        lock.withLock { connected = false }
+    }
+
     func sendCommand(_ command: ELM327Command) async throws -> String {
         lock.withLock {
             commandLog.append(command.raw)
         }
-        return try await handler(command)
+        let response = try await handler(command)
+        guard isConnected else { throw OBDError.notConnected }
+        return response
     }
+}
+
+private final class AdvancedLinkHandle: @unchecked Sendable {
+    weak var transport: AdvancedScriptedTransport?
 }
 
 private actor AdvancedAsyncGate {

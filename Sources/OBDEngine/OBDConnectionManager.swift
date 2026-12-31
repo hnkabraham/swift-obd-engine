@@ -569,6 +569,10 @@ public final class OBDConnectionManager: NSObject, @unchecked Sendable {
             self.automaticReconnectEnabled = false
             self.cancelReconnect()
             self.stopScanInternal()
+            // Every timer that could end this state was just cancelled.
+            if self.connectionState.status == .scanning {
+                self.updateState(.disconnected)
+            }
         }
     }
 
