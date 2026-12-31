@@ -54,7 +54,7 @@ public final class OBDParser: OBDParserProtocol {
 
     private static let twoBytePIDs: Set<String> = [
         "0C", "10", "1F", "21", "23",
-        "3C", "3E", "42", "43", "44",
+        "3C", "3D", "3E", "42", "43", "44",
     ]
 
     private static let fourBytePIDs: Set<String> = ["24", "25"]

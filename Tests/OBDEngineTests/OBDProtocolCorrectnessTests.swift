@@ -387,6 +387,18 @@ final class OBDPIDReferenceVectorTests: XCTestCase {
         )
     }
 
+    func testBank2CatalystTemperatureUsesItsOwnPID() {
+        // 0x3E is bank 1 sensor 2, so using it here showed the wrong bank.
+        XCTAssertEqual(StandardPIDLibrary.catalystTemp2.hexCode, "3D")
+
+        let value = parser.parsePIDValue(
+            hexCode: "3D",
+            rawBytes: [0x11, 0x94],
+            definition: StandardPIDLibrary.catalystTemp2
+        )
+        XCTAssertEqual(value?.value ?? -1, 410, accuracy: 0.001)
+    }
+
     func testUnverifiedGenericPIDsAreNotAdvertised() {
         XCTAssertNil(StandardPIDLibrary.definition(for: "70"))
         XCTAssertNil(StandardPIDLibrary.definition(for: "82"))

@@ -155,7 +155,8 @@ public enum StandardPIDLibrary {
         category: .emissions, equation: .linear(multiplier: 0.1, offset: -40))
 
     public static let catalystTemp2 = PIDDefinition(
-        hexCode: "3E", name: "Catalyst Temp B2 S1", description: "Catalyst temperature bank 2 sensor 1",
+        // SAE J1979 orders these B1S1, B2S1, B1S2, B2S2 from 0x3C.
+        hexCode: "3D", name: "Catalyst Temp B2 S1", description: "Catalyst temperature bank 2 sensor 1",
         unit: "°C", minValue: -40, maxValue: 6514,
         category: .emissions, equation: .linear(multiplier: 0.1, offset: -40))
 
