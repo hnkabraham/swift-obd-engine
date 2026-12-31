@@ -606,6 +606,26 @@ final class OBDLifecycleHardeningTests: XCTestCase {
         XCTAssertEqual(service.vehicleLinkState, .adapterConnected)
     }
 
+    func testDeselectVehicleDoesNotCancelTheNextInitialization()
+        async throws {
+        let transport = LifecycleTransport { command in
+            lifecycleInitializationResponse(command)
+        }
+        let service = OBDService(
+            commandTransport: transport,
+            capabilityCache: LifecycleMemoryCapabilityStore()
+        )
+
+        // The cancellation is delivered asynchronously, so one pass could win
+        // the race by luck.
+        for _ in 0..<200 {
+            service.deselectVehicle()
+            let next = Vehicle(make: "Honda", model: "Accord", year: 2020)
+            try await service.initialize(for: next)
+            XCTAssertTrue(service.isVehicleReady(for: next))
+        }
+    }
+
     func testForegroundReconciliationPreservesTransportButRequiresFreshProbe()
         async throws {
         let transport = LifecycleTransport { command in

@@ -112,6 +112,7 @@ private actor OBDInitializationFlight {
         let useWarmStart: Bool
         let transportGeneration: UInt64
         let vehicleSelectionGeneration: UInt64
+        let cancellationEpoch: UInt64
     }
 
     private struct ActiveFlight {
@@ -161,8 +162,11 @@ private actor OBDInitializationFlight {
         }
     }
 
-    func cancel() {
-        active?.task.cancel()
+    /// Cancels only a flight requested before `epoch`. Callers reach this
+    /// actor asynchronously, so a newer request may already own the flight.
+    func cancel(requestedBefore epoch: UInt64) {
+        guard let active, active.key.cancellationEpoch < epoch else { return }
+        active.task.cancel()
     }
 }
 
@@ -222,6 +226,7 @@ public final class OBDService: @unchecked Sendable {
     private var _supportedMode01PIDs: Set<UInt8> = []
     private var _protocolProbeLatency: TimeInterval?
     private var _vehicleSelectionGeneration: UInt64 = 0
+    private var _initializationCancellationEpoch: UInt64 = 0
 
     private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
         stateLock.lock()
@@ -292,9 +297,6 @@ public final class OBDService: @unchecked Sendable {
         get { withStateLock { _protocolProbeLatency } }
         set { withStateLock { _protocolProbeLatency = newValue } }
     }
-    private var vehicleSelectionGeneration: UInt64 {
-        withStateLock { _vehicleSelectionGeneration }
-    }
 
     public init(
         connectionManager: OBDConnectionManager = OBDConnectionManager(),
@@ -333,7 +335,7 @@ public final class OBDService: @unchecked Sendable {
     // MARK: - Connection
 
     public func connect() {
-        Task { await initializationFlight.cancel() }
+        cancelInitializationInProgress()
         connectionManager.delegate = self
         demoConnectionState = nil
         isDemoMode = false
@@ -372,7 +374,7 @@ public final class OBDService: @unchecked Sendable {
     }
 
     public func disconnect() {
-        Task { await initializationFlight.cancel() }
+        cancelInitializationInProgress()
         let wasDemo = isDemoMode
         isDemoMode = false
         selectedVehicle = nil
@@ -395,7 +397,7 @@ public final class OBDService: @unchecked Sendable {
     /// evidence or capabilities learned for a vehicle that is no longer
     /// selected.
     public func deselectVehicle() {
-        Task { await initializationFlight.cancel() }
+        cancelInitializationInProgress()
         selectedVehicle = nil
         resetVehicleLink()
         updateVehicleLinkState(
@@ -528,7 +530,9 @@ public final class OBDService: @unchecked Sendable {
             }
         }
 
-        let selectionGeneration = vehicleSelectionGeneration
+        let (selectionGeneration, cancellationEpoch) = withStateLock {
+            (_vehicleSelectionGeneration, _initializationCancellationEpoch)
+        }
         let cached = forceAutomaticProtocol
             ? nil
             : vehicleID.flatMap {
@@ -540,7 +544,8 @@ public final class OBDService: @unchecked Sendable {
             forceAutomaticProtocol: forceAutomaticProtocol,
             useWarmStart: useWarmStart,
             transportGeneration: generation,
-            vehicleSelectionGeneration: selectionGeneration
+            vehicleSelectionGeneration: selectionGeneration,
+            cancellationEpoch: cancellationEpoch
         )
 
         try await initializationFlight.run(
@@ -2356,6 +2361,16 @@ public final class OBDService: @unchecked Sendable {
 
     // MARK: - Helpers
 
+    /// Cancels the initialization that is running now without touching one
+    /// requested after this call returns.
+    private func cancelInitializationInProgress() {
+        let epoch = withStateLock { () -> UInt64 in
+            _initializationCancellationEpoch &+= 1
+            return _initializationCancellationEpoch
+        }
+        Task { await initializationFlight.cancel(requestedBefore: epoch) }
+    }
+
     private func resetVehicleLink() {
         isInitialized = false
         detectedProtocolIdentifier = nil
@@ -2806,13 +2821,13 @@ extension OBDService: OBDConnectionManagerDelegate {
                 updateVehicleLinkState(.adapterConnected)
             }
         case .error(let message):
-            Task { await initializationFlight.cancel() }
+            cancelInitializationInProgress()
             resetVehicleLink()
             updateVehicleLinkState(
                 .error(message: message, adapterConnected: false)
             )
         case .disconnected, .scanning, .connecting, .disconnecting:
-            Task { await initializationFlight.cancel() }
+            cancelInitializationInProgress()
             resetVehicleLink()
             updateVehicleLinkState(.disconnected)
         }
