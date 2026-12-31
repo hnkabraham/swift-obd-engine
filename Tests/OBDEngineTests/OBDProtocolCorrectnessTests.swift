@@ -847,6 +847,27 @@ final class DTCSeverityClassificationTests: XCTestCase {
         )
     }
 
+    func testUnrecognizedCodeStaysUnassessedWhenSeveralServicesReportIt() async throws {
+        let transport = ScriptedOBDTransport { command in
+            if command.raw == "ATDPN" { return "A6" }
+            if command.raw.hasPrefix("AT") { return "OK" }
+            switch command.raw {
+            case "01 00": return "7E8 06 41 00 BE 3F A8 13"
+            case "03": return "7E8 04 43 01 12 34"
+            case "07": return "7E8 04 47 01 12 34"
+            case "0A": return "7E8 02 4A 00"
+            case "01 01": return "7E8 06 41 01 00 07 00 00"
+            default: return "NO DATA"
+            }
+        }
+        let service = OBDService(commandTransport: transport)
+        let scan = try await service.performFullScan(vehicle: vehicle)
+
+        let dtc = try XCTUnwrap(scan.dtcs.first)
+        XCTAssertEqual(dtc.observedStatuses, [.confirmed, .pending])
+        XCTAssertFalse(dtc.isSeverityClassified)
+    }
+
     func testClassifiedCodeKeepsItsAssessment() throws {
         let info = try XCTUnwrap(KnownDTCs.lookup("P0301"))
         XCTAssertEqual(info.severity, .high)

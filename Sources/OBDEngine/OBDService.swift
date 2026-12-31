@@ -2685,7 +2685,9 @@ public final class OBDService: @unchecked Sendable {
                 relatedTSBs: existing.relatedTSBs.isEmpty
                     ? value.relatedTSBs
                     : existing.relatedTSBs,
-                observedStatuses: statuses
+                observedStatuses: statuses,
+                isSeverityClassified: existing.isSeverityClassified ||
+                    value.isSeverityClassified
             )
         }
 
