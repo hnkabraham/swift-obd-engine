@@ -562,6 +562,7 @@ public final class OBDService: @unchecked Sendable {
                         return try await self.performInitialization(
                             transport: transport,
                             generation: generation,
+                            selectionGeneration: selectionGeneration,
                             cached: cached,
                             forceAutomaticProtocol:
                                 forceAutomaticProtocol,
@@ -659,6 +660,7 @@ public final class OBDService: @unchecked Sendable {
     private func performInitialization(
         transport: any OBDCommandTransport,
         generation: UInt64,
+        selectionGeneration: UInt64,
         cached: OBDVehicleCapabilities?,
         forceAutomaticProtocol: Bool,
         useWarmStart: Bool
@@ -668,7 +670,10 @@ public final class OBDService: @unchecked Sendable {
             generation: generation
         )
         if !useWarmStart {
-            updateVehicleLinkState(.initializingAdapter)
+            publishInitializationProgress(
+                .initializingAdapter,
+                selectionGeneration: selectionGeneration
+            )
         }
 
         let setupCommands: [ELM327Command]
@@ -704,7 +709,10 @@ public final class OBDService: @unchecked Sendable {
             throw error
         }
 
-        updateVehicleLinkState(.searchingVehicleProtocol)
+        publishInitializationProgress(
+            .searchingVehicleProtocol,
+            selectionGeneration: selectionGeneration
+        )
 
         var probeResponse: String?
         var probeLatency: TimeInterval = 0
@@ -2441,6 +2449,25 @@ public final class OBDService: @unchecked Sendable {
     ) {
         vehicleLinkState = state
         onVehicleLinkStateChange?(state)
+    }
+
+    /// A superseded flight can never publish an outcome, so it must not publish
+    /// progress either: nothing would move the link out of that state again.
+    private func publishInitializationProgress(
+        _ state: OBDVehicleLinkState,
+        selectionGeneration: UInt64
+    ) {
+        let ownsSession = withStateLock { () -> Bool in
+            guard !_isDemoMode,
+                  _vehicleSelectionGeneration == selectionGeneration else {
+                return false
+            }
+            _vehicleLinkState = state
+            return true
+        }
+        if ownsSession {
+            onVehicleLinkStateChange?(state)
+        }
     }
 
     private func validateConnectedVehicleIdentity(

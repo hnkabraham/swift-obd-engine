@@ -713,6 +713,36 @@ final class OBDLifecycleHardeningTests: XCTestCase {
         )
     }
 
+    func testSupersededInitializationDoesNotPublishProgress()
+        async throws {
+        let gate = LifecycleAsyncGate()
+        let transport = LifecycleTransport { command in
+            if command.raw == "ATZ" {
+                await gate.enterAndWait()
+            }
+            return lifecycleInitializationResponse(command)
+        }
+        let service = OBDService(
+            commandTransport: transport,
+            capabilityCache: LifecycleMemoryCapabilityStore()
+        )
+        let suspendedFlight = Task {
+            try await service.initialize(for: vehicle)
+        }
+        await gate.waitUntilEntered()
+
+        service.reconcileConnectionOnForeground()
+        await gate.release()
+
+        do {
+            try await suspendedFlight.value
+            XCTFail("The pre-foreground validation must not become ready")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(service.vehicleLinkState, .adapterConnected)
+    }
+
     func testMode04RequiresFreshMatchingVINImmediatelyBeforeClear()
         async throws {
         let ecuVINResponse = asciiHex(vehicle.vin!)
