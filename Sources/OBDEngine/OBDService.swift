@@ -1399,7 +1399,7 @@ public final class OBDService: @unchecked Sendable {
             )
         }
 
-        let attributedCode = try await readFreezeFrameDTC(
+        let attribution = try await readFreezeFrameAttribution(
             frameNumber: frameNumber
         )
         // A stored record answers PID 02, so a silent frame beyond the
@@ -1407,10 +1407,10 @@ public final class OBDService: @unchecked Sendable {
         // value PIDs against it would cost six NO DATA timeouts per scan on
         // every single-frame vehicle. Frame 0 keeps full probing for ECUs
         // that store data without implementing PID 02.
-        if frameNumber > 0, attributedCode == nil {
+        if frameNumber > 0, attribution == nil {
             return nil
         }
-        let actualCode = attributedCode ?? FreezeFrameData.unattributedDTCCode
+        let actualCode = attribution?.code ?? FreezeFrameData.unattributedDTCCode
         var values: [PIDValue] = []
         for definition in definitions {
             // The frame number must reach every PID read: requesting frame 1's
@@ -1428,8 +1428,18 @@ public final class OBDService: @unchecked Sendable {
                     response,
                     definition: definition,
                     responseService: 0x42,
-                    frameNumber: frameNumber
+                    frameNumber: frameNumber,
+                    onlyFrom: attribution?.sourceAddress
                 ) else {
+                    // Another ECU's record must not be filed under this DTC.
+                    if parser.parsePIDResponse(
+                        response,
+                        definition: definition,
+                        responseService: 0x42,
+                        frameNumber: frameNumber
+                    ) != nil {
+                        continue
+                    }
                     throw OBDError.invalidResponse
                 }
                 values.append(value)
@@ -1442,7 +1452,7 @@ public final class OBDService: @unchecked Sendable {
         // A record whose stored parameters fall outside the six standard
         // PIDs still exists — its PID 02 attribution is evidence on its own
         // and must not be conflated with "no record here".
-        if values.isEmpty, attributedCode == nil {
+        if values.isEmpty, attribution == nil {
             return nil
         }
         return FreezeFrameData(
@@ -1503,7 +1513,9 @@ public final class OBDService: @unchecked Sendable {
         return frames.first { $0.dtcCode == dtcCode } ?? frames.first
     }
 
-    private func readFreezeFrameDTC(frameNumber: UInt8) async throws -> String? {
+    private func readFreezeFrameAttribution(
+        frameNumber: UInt8
+    ) async throws -> (code: String, sourceAddress: String?)? {
         let command = ELM327Command.readFreezeFramePID("02", frameNumber: frameNumber)
         do {
             let response = try await commandCoordinator.send(command)
@@ -1521,7 +1533,7 @@ public final class OBDService: @unchecked Sendable {
                 return payload[index + 2] == frameNumber
             }
             guard hasPIDResponse else { throw OBDError.invalidResponse }
-            return parser.parseFreezeFrameDTC(
+            return parser.freezeFrameAttribution(
                 from: response,
                 frameNumber: frameNumber
             )

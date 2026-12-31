@@ -101,6 +101,23 @@ public final class OBDParser: OBDParserProtocol {
         responseService: UInt8 = 0x41,
         frameNumber: UInt8 = 0
     ) -> PIDValue? {
+        parsePIDResponse(
+            rawData,
+            definition: definition,
+            responseService: responseService,
+            frameNumber: frameNumber,
+            onlyFrom: nil
+        )
+    }
+
+    /// `sourceAddress` limits the reading to one ECU; nil accepts any.
+    func parsePIDResponse(
+        _ rawData: String,
+        definition: PIDDefinition,
+        responseService: UInt8,
+        frameNumber: UInt8,
+        onlyFrom sourceAddress: String?
+    ) -> PIDValue? {
         guard let pid = UInt8(Self.normalizedPID(definition.hexCode), radix: 16) else { return nil }
 
         // More than one ECU can answer the same Mode 01 request, and a gateway
@@ -111,7 +128,9 @@ public final class OBDParser: OBDParserProtocol {
         // (`readCustomPID` already applies this rule for imported PIDs.)
         var candidates: [(address: String, value: PIDValue)] = []
 
-        for payload in decodedAddressedFrames(from: rawData) {
+        for payload in decodedAddressedFrames(from: rawData)
+            where sourceAddress == nil ||
+                payload.sourceAddress == sourceAddress {
             let frame = payload.bytes
             guard let serviceIndex = frame.firstIndex(of: responseService),
                   frame.indices.contains(serviceIndex + 1),
@@ -313,7 +332,21 @@ public final class OBDParser: OBDParserProtocol {
         from rawData: String,
         frameNumber: UInt8 = 0
     ) -> String? {
-        for frame in decodedFrames(from: rawData) {
+        freezeFrameAttribution(from: rawData, frameNumber: frameNumber)?.code
+    }
+
+    /// The triggering DTC together with the ECU that stored the record.
+    ///
+    /// Every ECU answers PID 02, and one without a stored record answers
+    /// `00 00`, so a zero only rules out the ECU that sent it. When several
+    /// ECUs hold a record the lowest address wins, as in `parsePIDResponse`.
+    func freezeFrameAttribution(
+        from rawData: String,
+        frameNumber: UInt8
+    ) -> (code: String, sourceAddress: String?)? {
+        var candidates: [(code: String, sourceAddress: String?)] = []
+        for payload in decodedAddressedFrames(from: rawData) {
+            let frame = payload.bytes
             guard let serviceIndex = frame.indices.first(where: {
                 frame[$0] == 0x42 &&
                     frame.indices.contains($0 + 4) &&
@@ -325,9 +358,12 @@ public final class OBDParser: OBDParserProtocol {
 
             let raw = (UInt16(frame[serviceIndex + 3]) << 8) |
                 UInt16(frame[serviceIndex + 4])
-            return raw == 0 ? nil : decodeDTC(raw)
+            guard raw != 0 else { continue }
+            candidates.append((decodeDTC(raw), payload.sourceAddress))
         }
-        return nil
+        return candidates.min {
+            ($0.sourceAddress ?? "") < ($1.sourceAddress ?? "")
+        }
     }
 
     // MARK: - Vehicle identification number

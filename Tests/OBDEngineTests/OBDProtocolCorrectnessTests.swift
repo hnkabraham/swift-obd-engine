@@ -710,6 +710,44 @@ final class OBDScanCompletenessTests: XCTestCase {
         XCTAssertEqual(frame.pids.map(\.pid.hexCode), ["04"])
     }
 
+    func testFreezeFrameComesFromTheECUThatStoredTheCode() async throws {
+        let engine = "7E8 05 42 02 00 03 01"
+        let transmission = "7E9 05 42 02 00 00 00"
+        for attribution in [
+            "\(engine)\r\(transmission)", "\(transmission)\r\(engine)",
+        ] {
+            let service = OBDService(
+                commandTransport: ScriptedOBDTransport { command in
+                    command.raw == "02 02 00" ? attribution : "NO DATA"
+                }
+            )
+            let frame = try await service.readFreezeFrame()
+            XCTAssertEqual(frame?.dtcCode, "P0301")
+        }
+
+        // Only the second ECU holds a record, so its values belong to the
+        // code even though another ECU with a lower address also answers.
+        let service = OBDService(
+            commandTransport: ScriptedOBDTransport { command in
+                switch command.raw {
+                case "02 02 00":
+                    return "7E8 05 42 02 00 00 00\r7E9 05 42 02 00 07 00"
+                case "02 0C 00":
+                    return "7E8 05 42 0C 00 00 00\r7E9 05 42 0C 00 1A F8"
+                case "02 05 00":
+                    return "7E8 04 42 05 00 28"
+                default:
+                    return "NO DATA"
+                }
+            }
+        )
+        let result = try await service.readFreezeFrame()
+        let frame = try XCTUnwrap(result)
+        XCTAssertEqual(frame.dtcCode, "P0700")
+        XCTAssertEqual(frame.pids.map(\.pid.hexCode), ["0C"])
+        XCTAssertEqual(frame.pids.first?.value ?? -1, 1726, accuracy: 0.001)
+    }
+
     func testFreezeFrameUsesExplicitLabelWhenPID02IsUnavailable() async throws {
         let transport = ScriptedOBDTransport { command in
             switch command.raw {
