@@ -1793,7 +1793,7 @@ public final class OBDService: @unchecked Sendable {
                         )
                     )
                     if error is OBDCommandCoordinatorError {
-                        disconnect()
+                        abandonUnrestoredAdapter()
                         shouldStop = true
                         break
                     }
@@ -1838,7 +1838,7 @@ public final class OBDService: @unchecked Sendable {
                     )
                 )
                 if error is OBDCommandCoordinatorError {
-                    disconnect()
+                    abandonUnrestoredAdapter()
                     shouldStop = true
                 }
             }
@@ -2377,6 +2377,16 @@ public final class OBDService: @unchecked Sendable {
             return _initializationCancellationEpoch
         }
         Task { await initializationFlight.cancel(requestedBefore: epoch) }
+    }
+
+    /// Drops an adapter whose request header could not be restored.
+    ///
+    /// A link that is already gone has nothing left to protect: reconnecting
+    /// resets the adapter, and an intentional disconnect here would deselect
+    /// the vehicle and cancel that reconnect.
+    private func abandonUnrestoredAdapter() {
+        guard commandTransport.isConnected else { return }
+        disconnect()
     }
 
     private func resetVehicleLink() {
