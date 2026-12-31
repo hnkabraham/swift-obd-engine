@@ -902,6 +902,29 @@ final class OBDConnectionRecoveryTests: XCTestCase {
         XCTAssertEqual(fixture.manager.connectionState.status, .scanning)
     }
 
+    // MARK: Stopping a scan
+
+    @MainActor
+    func testStopScanningLeavesTheScanningState() {
+        let fixture = makeFixture()
+        fixture.manager.connect()
+        XCTAssertEqual(fixture.manager.connectionState.status, .scanning)
+
+        fixture.manager.stopScanning()
+
+        XCTAssertEqual(fixture.manager.connectionState.status, .disconnected)
+
+        // A late advertisement must not start a connection the user stopped.
+        fixture.central.emit(.discovered(
+            peripheral: adapter("OBDLink CX"),
+            advertisedLocalName: nil,
+            rssi: -50,
+            advertisedServiceUUIDs: []
+        ))
+        XCTAssertEqual(fixture.manager.connectionState.status, .disconnected)
+        XCTAssertTrue(fixture.central.connectCalls.isEmpty)
+    }
+
     // MARK: Seam laziness
 
     /// Every test above depends on the fake being the only central this process
