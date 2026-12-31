@@ -1429,7 +1429,7 @@ public final class OBDService: @unchecked Sendable {
                     definition: definition,
                     responseService: 0x42,
                     frameNumber: frameNumber,
-                    onlyFrom: attribution?.sourceAddress
+                    onlyFrom: attribution?.ecuAddress
                 ) else {
                     // Another ECU's record must not be filed under this DTC.
                     if parser.parsePIDResponse(
@@ -1515,7 +1515,7 @@ public final class OBDService: @unchecked Sendable {
 
     private func readFreezeFrameAttribution(
         frameNumber: UInt8
-    ) async throws -> (code: String, sourceAddress: String?)? {
+    ) async throws -> (code: String, ecuAddress: String?)? {
         let command = ELM327Command.readFreezeFramePID("02", frameNumber: frameNumber)
         do {
             let response = try await commandCoordinator.send(command)
@@ -2852,7 +2852,7 @@ public final class OBDService: @unchecked Sendable {
             let code = payload.bytes[2]
             if code == 0x78,
                payloads[(index + 1)...].contains(where: {
-                   $0.sourceAddress == payload.sourceAddress &&
+                   $0.ecuAddress == payload.ecuAddress &&
                        (isPositive($0) || isNegative($0))
                }) {
                 continue

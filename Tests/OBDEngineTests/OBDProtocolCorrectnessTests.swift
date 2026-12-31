@@ -290,6 +290,15 @@ final class OBDTransportReassemblyTests: XCTestCase {
         """
         XCTAssertEqual(parser.parseECUName(from: legacy), "ECM-EngineControl")
         XCTAssertNil(parser.parseECUName(from: "NO DATA>"))
+
+        // The code in a negative response can be printable ASCII (0x78 is "x",
+        // 0x31 is "1") and must not become part of the name.
+        XCTAssertEqual(
+            parser.parseECUName(
+                from: "7E8 03 7F 09 78\r7E8 06 49 0A 01 45 43 4D\r7E9 03 7F 09 31>"
+            ),
+            "ECM"
+        )
     }
 
     func testRawASCIIVINIsNotMistakenForLegacyHeader() {
@@ -746,6 +755,25 @@ final class OBDScanCompletenessTests: XCTestCase {
         XCTAssertEqual(frame.dtcCode, "P0700")
         XCTAssertEqual(frame.pids.map(\.pid.hexCode), ["0C"])
         XCTAssertEqual(frame.pids.first?.value ?? -1, 1726, accuracy: 0.001)
+    }
+
+    func testFreezeFrameKeepsValuesWhenKWPHeaderCarriesTheLength() async throws {
+        // ISO 14230 puts the message length in the first header byte, so one
+        // ECU's replies do not share a header: 85 F1 10, then 84 F1 10.
+        let service = OBDService(
+            commandTransport: ScriptedOBDTransport { command in
+                switch command.raw {
+                case "02 02 00": return "85F1104202000301CE"
+                case "02 0C 00": return "85F110420C001AF8E6"
+                case "02 05 00": return "84F1104205007B47"
+                default: return "NO DATA"
+                }
+            }
+        )
+        let result = try await service.readFreezeFrame()
+        let frame = try XCTUnwrap(result)
+        XCTAssertEqual(frame.dtcCode, "P0301")
+        XCTAssertEqual(frame.pids.map(\.pid.hexCode), ["05", "0C"])
     }
 
     func testFreezeFrameUsesExplicitLabelWhenPID02IsUnavailable() async throws {

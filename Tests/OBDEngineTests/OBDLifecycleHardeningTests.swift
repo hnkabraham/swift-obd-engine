@@ -776,6 +776,12 @@ final class OBDLifecycleHardeningTests: XCTestCase {
         )
 
         try await service.clearDTCs(for: vehicle)
+
+        // ISO 14230: the same ECU, but the length in its header changes.
+        let kwpService = makeClearService(
+            clearResponse: "83F1107F04787F\r81F11044C6>"
+        )
+        try await kwpService.clearDTCs(for: vehicle)
     }
 
     func testMode04StillFailsWhenAnyECUDoesNotConfirmTheClear()
