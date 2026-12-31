@@ -2740,13 +2740,11 @@ public final class OBDService: @unchecked Sendable {
 
         if let serviceToken = command.split(whereSeparator: \.isWhitespace).first,
            let service = UInt8(serviceToken, radix: 16),
-           let negative = parser.responsePayloads(from: response).first(where: {
-               $0.count >= 3 && $0[0] == 0x7F && $0[1] == service
-           }) {
-            let responseCode = negative[2]
-            if responseCode == 0x11 ||
-                responseCode == 0x12 ||
-                responseCode == 0x31 {
+           let responseCode = Self.decisiveNegativeResponseCode(
+               for: service,
+               in: parser.addressedResponsePayloads(from: response)
+           ) {
+            if Self.unsupportedResponseCodes.contains(responseCode) {
                 throw OBDError.unsupportedByVehicle(.commandFailed(
                     String(
                         format: String(
@@ -2797,6 +2795,52 @@ public final class OBDService: @unchecked Sendable {
                 )
             ))
         }
+    }
+
+    /// serviceNotSupported, subFunctionNotSupported, requestOutOfRange.
+    private static let unsupportedResponseCodes: Set<UInt8> = [
+        0x11, 0x12, 0x31,
+    ]
+
+    /// The first negative response that decides the outcome of a request.
+    ///
+    /// Two negatives say nothing about the answer that came with them:
+    /// - `7F xx 78` (response pending) announces that the same ECU's real
+    ///   answer follows, which is routine for Mode 04.
+    /// - On a functional read, one ECU not supporting the service must not
+    ///   discard another ECU's data. Mode 04 stays strict, because a clear is
+    ///   only done when no ECU refused it.
+    private static func decisiveNegativeResponseCode(
+        for service: UInt8,
+        in payloads: [AddressedOBDResponsePayload]
+    ) -> UInt8? {
+        func isPositive(_ payload: AddressedOBDResponsePayload) -> Bool {
+            payload.bytes.first == service &+ 0x40
+        }
+        func isNegative(_ payload: AddressedOBDResponsePayload) -> Bool {
+            payload.bytes.count >= 3 &&
+                payload.bytes[0] == 0x7F &&
+                payload.bytes[1] == service
+        }
+
+        for (index, payload) in payloads.enumerated()
+            where isNegative(payload) {
+            let code = payload.bytes[2]
+            if code == 0x78,
+               payloads[(index + 1)...].contains(where: {
+                   $0.sourceAddress == payload.sourceAddress &&
+                       (isPositive($0) || isNegative($0))
+               }) {
+                continue
+            }
+            if service != 0x04,
+               unsupportedResponseCodes.contains(code),
+               payloads.contains(where: isPositive) {
+                continue
+            }
+            return code
+        }
+        return nil
     }
 
     private func isNoDataResponse(_ response: String) -> Bool {

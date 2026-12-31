@@ -769,6 +769,54 @@ final class OBDLifecycleHardeningTests: XCTestCase {
         )
     }
 
+    func testMode04AcceptsPositiveReplyAfterResponsePending()
+        async throws {
+        let service = makeClearService(
+            clearResponse: "7E8 03 7F 04 78\r7E8 01 44>"
+        )
+
+        try await service.clearDTCs(for: vehicle)
+    }
+
+    func testMode04StillFailsWhenAnyECUDoesNotConfirmTheClear()
+        async {
+        let responses = [
+            // Pending, and the final answer never arrived.
+            "7E8 03 7F 04 78>",
+            // The pending ECU stayed silent; only another one cleared.
+            "7E8 03 7F 04 78\r7E9 01 44>",
+            "7E8 03 7F 04 78\r7E8 03 7F 04 22>",
+            "7E8 01 44\r7E9 03 7F 04 22>",
+            "7E8 01 44\r7E9 03 7F 04 11>",
+        ]
+        for response in responses {
+            let service = makeClearService(clearResponse: response)
+            do {
+                try await service.clearDTCs(for: vehicle)
+                XCTFail("Must not report a completed clear for \(response)")
+            } catch {
+                XCTAssertTrue(error is OBDError)
+            }
+        }
+    }
+
+    private func makeClearService(clearResponse: String) -> OBDService {
+        let ecuVINResponse = asciiHex(vehicle.vin!)
+        return OBDService(
+            commandTransport: LifecycleTransport { command in
+                switch command.raw {
+                case "09 02":
+                    return ecuVINResponse
+                case "04":
+                    return clearResponse
+                default:
+                    return lifecycleInitializationResponse(command)
+                }
+            },
+            capabilityCache: LifecycleMemoryCapabilityStore()
+        )
+    }
+
     func testMode04RejectsMismatchedVINWithoutSendingClear()
         async {
         let ecuVINResponse = asciiHex("1M8GDM9AXKP042788")

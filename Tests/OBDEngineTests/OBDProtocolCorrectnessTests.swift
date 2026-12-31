@@ -608,6 +608,30 @@ final class OBDScanCompletenessTests: XCTestCase {
         XCTAssertTrue(scan.liveData.isEmpty)
     }
 
+    func testSecondECUWithoutTheServiceDoesNotHideAnotherECUsCodes() async throws {
+        let transport = ScriptedOBDTransport { command in
+            if command.raw == "ATDPN" { return "A6" }
+            if command.raw.hasPrefix("AT") { return "OK" }
+            switch command.raw {
+            case "01 00":
+                return "7E8 06 41 00 00 00 00 00\r7E9 03 7F 01 12"
+            case "03":
+                return "7E8 04 43 01 04 20\r7E9 03 7F 03 11"
+            case "07":
+                return "7E9 03 7F 07 11\r7E8 04 47 01 01 33"
+            case "01 01":
+                return "7E8 06 41 01 00 07 00 00"
+            default:
+                return "NO DATA"
+            }
+        }
+        let service = OBDService(commandTransport: transport)
+
+        let scan = try await service.performFullScan(vehicle: vehicle)
+
+        XCTAssertEqual(scan.dtcs.map(\.code), ["P0420", "P0133"])
+    }
+
     func testUnsupportedVehicleClassificationIsStructuralAndLocaleIndependent() {
         // Classification must key off the error CASE, never off localized
         // display text: on a non-English device the old substring match lost
